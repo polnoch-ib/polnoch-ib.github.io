@@ -1,14 +1,10 @@
 name: Polnoch mirror
 on:
   schedule:
-    - cron: '7,22,37,52 * * * *'
+    - cron: '9-59/15 * * * *'
   workflow_dispatch:
   push:
     branches: [main]
-    paths:
-      - '.github/workflows/mirror.yml'
-      - '.github/publish.mjs'
-      - 'index.html'
 
 permissions:
   contents: read
@@ -18,11 +14,29 @@ concurrency:
 
 jobs:
   build:
+    permissions:
+      contents: read
+      actions: read
     runs-on: ubuntu-latest
     timeout-minutes: 8
     outputs:
       updated: ${{ steps.copy.outputs.updated }}
     steps:
+      # Pages also publishes the static branch on push. Let it finish first.
+      - name: Wait for branch Pages build
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          for i in $(seq 1 24); do
+            sleep 10
+            state=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs?head_sha=$GITHUB_SHA&per_page=50" --jq '[.workflow_runs[] | select(.name == "pages build and deployment")] | first | .status // "unknown"' || echo unknown)
+            if [ "$state" = completed ]; then exit 0; fi
+            if [ "$state" = unknown ] && [ "$i" -ge 10 ]; then exit 0; fi
+          done
+          echo 'Branch deployment still running, preserving the next scheduled refresh.'
+          exit 1
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
@@ -55,3 +69,4 @@ jobs:
     steps:
       - id: deployment
         uses: actions/deploy-pages@v4
+
