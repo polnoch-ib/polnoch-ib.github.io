@@ -1,0 +1,188 @@
+--- /dev/null
++++ b/lib/pages-mirror.ts
+@@ -0,0 +1,55 @@
++import type { BoardSnapshot, BoardUpdate } from './board-snapshot';
++
++type Copy=BoardSnapshot & {mirror?:boolean};
++let lastCheck=0;
++const mirrorOnly=()=>new URL(location.href).searchParams.get('mirror')==='1';
++
++export async function readMirror(signal:AbortSignal,prev?:Copy|null):Promise<Copy>{
++ const get=async(path:string,cache:RequestCache)=>{
++  const r=await fetch('/mirror/'+path+'.json',{signal,cache,credentials:'omit'});
++  if(!r.ok)throw Error('mirror HTTP '+r.status);
++  return r.json();
++ };
++ const {state,count,parts}=await get('index','no-store') as {state:BoardSnapshot;count:number;parts:string[]};
++ if(!Number.isSafeInteger(state?.serverTime)||!Number.isSafeInteger(state?.live?.epoch)||!Number.isSafeInteger(state.revision)||
++    !Number.isSafeInteger(count)||count<1||!Array.isArray(parts)||parts.length>200||!parts.every(p=>/^[a-f0-9]{24}$/.test(p)))throw Error('invalid index');
++ if(prev?.mirror&&prev.serverTime>=state.serverTime)return prev;
++ const catalog=(await Promise.all(parts.map(part=>get(part,'force-cache')))).flat() as Copy['catalog'];
++ if(catalog.length!==count||new Set(catalog.map(t=>t.id)).size!==count||catalog.some(t=>!Array.isArray(t.posts)||!Number.isSafeInteger(t.id)))throw Error('partial snapshot');
++ return {...state,catalog,mirror:true,older:undefined,online:0};
++}
++
++export async function loadPages(url:string,previous:Copy|null,abort:AbortController,manual=false):Promise<BoardUpdate & {mirror?:boolean}>{
++ if(previous?.mirror&&!manual&&Date.now()-lastCheck<120000)return previous;
++ const local=mirrorOnly();
++ const primary=new AbortController(),mirror=new AbortController();
++ const cancel=()=>{primary.abort();mirror.abort()};
++ if(abort.signal.aborted)throw Error('cancelled');
++ abort.signal.addEventListener('abort',cancel,{once:true});
++ let start:()=>void=()=>{};
++ const wait=new Promise<void>(resolve=>{start=resolve});
++ const delay=setTimeout(start,3000);
++ try{
++   if(local){lastCheck=Date.now();return await readMirror(mirror.signal,previous)}
++   const main=async()=>{
++    try{
++     const r=await fetch(url,{signal:primary.signal,credentials:'omit',cache:'no-store'});
++     if(!r.ok)throw Error('primary unavailable');
++     const d=await r.json() as BoardUpdate;
++     if(!Number.isSafeInteger(d.serverTime)||!Number.isSafeInteger(d.live?.epoch)||!Number.isSafeInteger(d.revision)||(!d.catalog&&(!previous||previous.offline)))throw Error('invalid response');
++     if(previous?.mirror&&d.serverTime<previous.serverTime)throw Error('stale response');
++     return d;
++    }catch(e){start();throw e}
++   };
++   const backup=async()=>{
++    await wait;
++    if(mirror.signal.aborted)throw Error('cancelled');
++    const copy=await readMirror(mirror.signal,previous);
++    if(previous&&!previous.offline&&!previous.mirror&&copy.serverTime<previous.serverTime)throw Error('stale copy');
++    return copy;
++   };
++   const result=await Promise.any([main(),backup()]);
++   if('mirror' in result&&result.mirror)lastCheck=Date.now();
++   return result;
++ }finally{clearTimeout(delay);cancel();start();abort.signal.removeEventListener('abort',cancel)}
++}
+--- a/lib/board-snapshot.ts
++++ b/lib/board-snapshot.ts
+@@ -10,7 +10,7 @@
+   catalogRevision: number;
+   generation: 'prepared' | 'ai' | 'reserve';
+   metrics?:Record<string,{total:number;topics:number}[]>;
+-  totals?:Record<string,number>; older?:number; lastPublication?:number; offline?:boolean;
++  totals?:Record<string,number>; older?:number; lastPublication?:number; offline?:boolean; mirror?:boolean;
+   story?: StorySnapshot;
+ };
+ export type BoardUpdate = Omit<BoardSnapshot, 'catalog'> & { catalog?: Thread[]; changedThreads?: Thread[] };
+--- a/hooks/use-board-state.ts
++++ b/hooks/use-board-state.ts
+@@ -2,6 +2,7 @@
+ 
+ import { useCallback, useEffect, useRef, useState } from 'react';
+ import type { BoardSnapshot, BoardUpdate } from '@/lib/board-snapshot';
++import { loadPages } from '@/lib/pages-mirror';
+ import { boardApiUrl } from '@/lib/board-api-url';
+ 
+ export function useBoardState(initial: BoardSnapshot | null, auto: boolean, complete=true) {
+@@ -15,13 +16,13 @@
+ 
+   const wantsAll=useRef(complete);
+   wantsAll.current=complete;
+-  const sync = useCallback((): Promise<BoardSnapshot | null> => {
++  const sync = useCallback((manual=false): Promise<BoardSnapshot | null> => {
+     if (inFlight.current) return inFlight.current;
+     const abort = new AbortController();
+     controller.current = abort;
+     // A first visit downloads the published history, unlike small live deltas.
+     if(!current.current&&typeof navigator!=='undefined'&&navigator.onLine===false)abort.abort();
+-    const timeout = setTimeout(() => abort.abort(), current.current ? 15_000 : 30_000);
++    const timeout = setTimeout(() => abort.abort(), current.current ? 25_000 : 40_000);
+     setLoading(true);
+     const request = (async () => {
+       try {
+@@ -29,11 +30,8 @@
+         const paging=existing?.older && wantsAll.current && !existing.offline;
+ 
+         const url=paging?boardApiUrl()+'&before='+existing.older:boardApiUrl(existing&&!existing.offline?existing.catalogRevision??0:undefined);
+-        const response = await fetch(url, {
+-          cache: 'no-store', credentials: 'same-origin', signal: abort.signal,
+-        });
+-        if (!response.ok) throw new Error('Board unavailable');
+-        const update = await response.json() as BoardUpdate;
++        const update = await loadPages(url,existing,abort,manual);
++        if(update===existing)return existing;
+         let catalog = update.catalog ?? current.current?.catalog;
+         if (!catalog || !Number.isFinite(update.serverTime) || !Number.isFinite(update.live?.epoch)) {
+           throw new Error('Invalid board snapshot');
+@@ -45,7 +43,7 @@
+           update.changedThreads.forEach(t => merged.set(t.id, t));
+           catalog = [...merged.values()];
+         }
+-        if(previous&&!previous.offline){
++        if(previous&&!previous.offline&&!update.mirror){
+           if(paging) {
+             const joined=new Map(catalog.map(t=>[t.id,t]));
+             previous.catalog.forEach(t=>joined.set(t.id,t));
+@@ -78,7 +76,7 @@
+         }
+         if (mounted.current) setError(current.current
+           ? 'Связь с бордой прервалась. Пока показываем последнее полученное обновление.'
+-          : 'Не удалось получить посты: сервер отвечает медленно или связь прервалась. Попробуй ещё раз. Если ты заходишь из РФ, может помочь VPN.');
++          : 'Не удалось получить посты: сервер отвечает медленно или связь прервалась. Попробуй ещё раз. Копия на GitHub тоже не ответила. Попробуй ещё раз чуть позже.');
+         return null;
+       } finally {
+         clearTimeout(timeout);
+--- a/components/imageboard.tsx
++++ b/components/imageboard.tsx
+@@ -112,7 +112,7 @@
+  function randomThread(){const pool=publishedThreads.filter(t=>!t.archive);if(pool.length)navigateBoard(threadUrl(pool[Math.floor(Math.random()*pool.length)]));}
+  function applyReplies(state:LiveState,target:Thread|undefined=thread){if(!target)return;const next=countPosts(target,state);const additions=target.posts.slice(shown,next).map(p=>p.id);setFresh(additions);setShown(next);if(additions[0])requestAnimationFrame(()=>document.getElementById(`p${additions[0]}`)?.scrollIntoView({behavior:'smooth',block:'center'}));}
+  function reveal(){applyReplies(live);}
+- async function refresh(){setRefreshing(true);try{const next=await sync();if(!next)return;if(thread&&latestThread.current?.id===thread.id){const updated=next.catalog.find(t=>t.id===thread.id)||thread;if(countPosts(updated,next.live)>shown)applyReplies(next.live,updated);else toast('Вы прочитали все ответы');}else toast('Лента обновлена');}finally{setRefreshing(false);}}
++ async function refresh(){setRefreshing(true);try{const next=await sync(true);if(!next)return;if(thread&&latestThread.current?.id===thread.id){const updated=next.catalog.find(t=>t.id===thread.id)||thread;if(countPosts(updated,next.live)>shown)applyReplies(next.live,updated);else toast('Вы прочитали все ответы');}else toast('Лента обновлена');}finally{setRefreshing(false);}}
+  function quoteLink(t:Thread,id:number){const post=id===t.id?undefined:t.posts.find(p=>p.id===id);const snippet=post?.body||t.body;return <Tooltip><TooltipTrigger asChild><Link className="quote-link" href={`${threadUrl(t)}#p${id}`} onClick={()=>{if(thread?.id===t.id){setShown(countPosts(t,live));requestAnimationFrame(()=>{const el=document.getElementById(`p${id}`);el?.scrollIntoView({behavior:'smooth',block:'center'});el?.classList.add('target-flash');setTimeout(()=>el?.classList.remove('target-flash'),1800);});}}}>&gt;&gt;{id}</Link></TooltipTrigger><TooltipContent sideOffset={5} className="quote-preview"><strong>Аноним №{id}</strong><Body text={snippet}/></TooltipContent></Tooltip>;}
+  function storyReferences(refs?:{threadId:number;postId:number}[]){return refs?.map(ref=>{const target=publishedThreads.find(t=>t.id===ref.threadId);return target?<Link key={ref.postId} className="story-reference" href={`${threadUrl(target)}#p${ref.postId}`}>Из другого разговора: {target.title} →</Link>:null;});}
+  function attachment(asset:Asset,id:number,small=false){return <div className={`attachment ${small?'attachment-small':''}`}><button className="file-link" onClick={()=>setPhoto({asset,id})}>{fileName(id)}</button><span className="file-meta">{Math.round(asset.bytes/1024)} КБ · {asset.width}×{asset.height}</span><button className="image-button" onClick={()=>setPhoto({asset,id})} aria-label={`Открыть изображение ${fileName(id)}`}><img src={assetUrl(asset)} alt={asset.alt??'Изображение к сообщению'} width={asset.width} height={asset.height} loading="lazy"/></button>{asset.illustration&&<a className="image-attribution" href={asset.source_page_url} target="_blank" rel="noreferrer">Иллюстрация · {asset.author} · {asset.license}</a>}</div>;}
+@@ -126,20 +126,21 @@
+  return <TooltipProvider delayDuration={250}><div className={prefs.compact?'site compact':'site'}>
+   <Link className="skip-link" href="#content">К содержимому</Link>
+   <div className="top-strip"><div className="strip-inner"><Link href="/" className="strip-home">полночь</Link><nav aria-label="Быстрый переход по доскам" className="quick-boards"><span>[</span>{boards.map(b=>b.code).map((code,i)=><span key={code}><Link className={board?.code===code?'current':''} title={boardOf(code)?.name} href={`/${code}/`}>{code}</Link>{i<boards.length-1&&<span className="slash"> / </span>}</span>)}<span>]</span></nav><button className="text-button top-settings" aria-label="Настройки" onClick={()=>setSettings(true)}><Settings2 size={13}/><span>Настройки</span></button></div></div>
+-  <div className="shell"><header className="masthead"><div className="mast-note"><span className="tiny-label">ТВОЙ УГОЛОК ИНТЕРНЕТА</span><span>Без имён. Без лишнего.</span></div><Link href="/" className="brand" aria-label="Полночь — главная"><span className="wordmark">полночь<span>*</span></span><span className="brand-caption">анонимная имиджборда</span></Link><div className="mast-stats"><span title="Симуляция активности по московскому времени"><i className="status-dot"/>{snapshot?`${online} ${plural(online,'аноним','анонима','анонимов')} · симуляция`:'Подключаемся…'}</span><span>{snapshot?shortNumber(postCount):'—'} {plural(postCount,'сообщение','сообщения','сообщений')} · {boards.length} {plural(boards.length,'доска','доски','досок')}</span><span>Время борды: {now?new Date(now).toLocaleTimeString('ru-RU',{timeZone:BOARD_TIME_ZONE,hour:'2-digit',minute:'2-digit'}):'—'} МСК</span></div></header>
++  <div className="shell"><header className="masthead"><div className="mast-note"><span className="tiny-label">ТВОЙ УГОЛОК ИНТЕРНЕТА</span><span>Без имён. Без лишнего.</span></div><Link href="/" className="brand" aria-label="Полночь — главная"><span className="wordmark">полночь<span>*</span></span><span className="brand-caption">анонимная имиджборда</span></Link><div className="mast-stats"><span title="Симуляция активности по московскому времени"><i className="status-dot"/>{snapshot?.mirror?'Копия на GitHub':snapshot?`${online} ${plural(online,'аноним','анонима','анонимов')} · симуляция`:'Подключаемся…'}</span><span>{snapshot?shortNumber(postCount):'—'} {plural(postCount,'сообщение','сообщения','сообщений')} · {boards.length} {plural(boards.length,'доска','доски','досок')}</span><span>Время борды: {now?new Date(now).toLocaleTimeString('ru-RU',{timeZone:BOARD_TIME_ZONE,hour:'2-digit',minute:'2-digit'}):'—'} МСК</span></div></header>
+    <div className="main-nav"><nav aria-label="Основная навигация"><Link href="/" className={isHome?'active':''}>Главная</Link><Link href="/catalog" className={parts[0]==='catalog'?'active':''}>Все треды</Link><Link href="/chronicle" className={isChronicle?'active':''}>Сводка</Link><Link href="/saved" className={isSaved?'active':''}><Bookmark size={14}/>Избранное{saved.length>0&&<span className="nav-count">{saved.length}</span>}</Link><Link href="/archive" className={parts[0]==='archive'?'active':''}>Архив</Link></nav><form className="site-search" onSubmit={search}><Search size={15}/><input value={query} onChange={e=>setQuery(e.target.value)} placeholder="Найти что-нибудь…" aria-label="Поиск по тредам"/><button type="submit" aria-label="Искать"><ArrowUpRight size={15}/></button></form><InfoTip side="bottom" text={prefs.dark?'Светлая тема':'Тёмная тема'}><button className="theme-button icon-button" onClick={()=>setPrefs(p=>({...p,dark:!p.dark}))} aria-label={prefs.dark?'Включить светлую тему':'Включить тёмную тему'}>{prefs.dark?<Sun size={18}/>:<Moon size={17}/>}</button></InfoTip></div>
+    <nav className="reader-nav" aria-label="Читатель">{Object.entries(sections).map(([slug,name])=><Link key={slug} href={'/'+slug} className={area===slug?'selected':''}>{name}</Link>)}{unreadSaved>0&&<Link href="/saved">В избранном +{unreadSaved}</Link>}</nav>
+    <main id="content">
+    {!!festive&&<div className="season">✳ {festive} ✳</div>}
++   {snapshot?.mirror&&!snapshot.offline&&<div className="notice-box" role="status">Копия на GitHub · {formatTime(snapshot.serverTime)} МСК. Новые сообщения появляются с задержкой. <button className="text-button" disabled={syncing} onClick={()=>void sync(true)}>Обновить</button></div>}
+    {snapshot?.offline&&<div className="notice-box">Без сети доступны сохранённые треды. <Link href="/saved">Открыть избранное →</Link></div>}
+    {snapshot&&!snapshot.offline&&snapshot.lastPublication&&now-snapshot.lastPublication>86400000?<p className="notice-box">Публикации на паузе. Последняя запись {formatTime(snapshot.lastPublication)} МСК.</p>:null}
+    {numberHit&&<p className="notice-box"><Link href={threadUrl(numberHit.thread)+'#p'+numberHit.id}>К сообщению №{numberHit.id} →</Link></p>}
+-    {snapshot&&serverError&&<div className="notice-box" role="status"><span>{serverError}</span><button className="text-button" disabled={syncing} onClick={()=>void sync()}>Повторить</button></div>}
++    {snapshot&&serverError&&<div className="notice-box" role="status"><span>{serverError}</span><button className="text-button" disabled={syncing} onClick={()=>void sync(true)}>Повторить</button></div>}
+     {isChronicle&&snapshot?<Chronicle story={snapshot?.story}/>:isInfo?<section className="info-page"><Link href="/" className="back-link"><ArrowLeft size={14}/>На главную</Link>{parts[0]==='about'?<><div className="page-heading"><h1>О Полночи</h1><span className="big-asterisk">*</span></div><p>Небольшое место в интернете, где разговор важнее имени. Ночные треды, старые игры, фотографии из окна и неизбежный чайник.</p><h2>Как устроен этот мир</h2><p>«Полночь» — интерактивная имитация имиджборды. Все обсуждения и анонимные участники вымышлены. Появление тредов и ответов, время активности и счётчик присутствующих создают атмосферу живого форума; это не реальные посетители.</p><p>У борды общая история на {boards.length} досках: треды, ответы и время их появления сохраняются на сервере. Новые разговоры и продолжения готовятся заранее и появляются постепенно по общему расписанию. Запас обсуждений пополняется отдельными выпусками. Онлайн следует суточному ритму по Москве: тише ночью и утром, оживлённее днём и вечером. Это симуляция, а не измерение реальных посетителей.</p><h2>Только чтение</h2><p>Постоянные вымышленные участники теперь помнят решения, ошибки и отношения. Последствия уже опубликованных сообщений собраны в <Link href="/chronicle">сводке Полночи</Link>. Интернет-фото подписаны как иллюстрации с настоящим автором: это не личные снимки персонажей.</p><p>Можно гулять по доскам, раскрывать картинки, переходить по цитатам, искать сообщения и сохранять треды. Публикация собственных сообщений отключена.</p><p>Избранное, скрытые темы и настройки сохраняются в этом браузере. Никакого аккаунта не требуется.</p><div className="info-links"><Link href="/faq">Как пользоваться</Link><Link href="/sources">Авторы фотографий</Link></div></>:parts[0]==='rules'?<><h1>Правила Полночи</h1><p className="lead">За каждым «Анонимом» мог бы быть человек. Начнём с этого.</p><ol className="rules-list"><li><b>Выбирай свою доску.</b> Игры — в /v/, музыку — в /mu/, котов — в /an/. Для всего остального есть /b/.</li><li><b>Спорь с мыслью.</b> Травля, угрозы, чужие персональные данные и попытки вычислить собеседника здесь не нужны.</li><li><b>Береги чужой просмотр.</b> Прячь сюжетные спойлеры и не пересказывай финал в заголовке.</li><li><b>Не захламляй разговор.</b> Спам, навязчивая реклама и бесконечные одинаковые сообщения мешают читать.</li><li><b>Оставь за дверью.</b> Сексуальный контент, жестокие изображения и призывы к ненависти не относятся к этому месту.</li></ol><div className="notice-box"><Lock size={17}/><span>Борда работает в режиме чтения. Новые сообщения посетителей не принимаются.</span></div></>:parts[0]==='faq'?<><h1>Как здесь всё устроено</h1><h2>Не получается подключиться?</h2><p>Если ты заходишь из РФ, попробуй включить VPN и подключиться ещё раз. Если это не помогло, проверь соединение и повтори попытку немного позже.</p><h2>Что такое доска и тред?</h2><p>Доска — раздел по интересам. Тред — отдельный разговор, который начинается с сообщения автора. ОП рядом с именем означает «автор треда».</p><h2>Куда ведут &gt;&gt;цифры?</h2><p>Это цитата другого сообщения. Наведи курсор, чтобы увидеть его, или нажми, чтобы перейти. Картинки тоже открываются по нажатию, Escape закрывает просмотр.</p><h2>Почему тред переместился вверх?</h2><p>В обычной сортировке сначала идут разговоры со свежими ответами. В каталоге можно выбрать другую сортировку. Пометка sage означает ответ без намерения поднять тему.</p><h2>Где мои закладки?</h2><p>Нажми значок закладки у треда. Он появится в «Избранном» и останется после перезагрузки в этом браузере.</p><h2>Как остановить обновления?</h2><p>Выключи «Живые обновления» в настройках. Остановится обновление твоего экрана; общая история борды продолжится. При возвращении получишь актуальное состояние. В открытом треде новые ответы ждут под кнопкой внизу и не сдвигают то, что ты читаешь.</p><h2>Можно написать?</h2><p>Нет, эта версия только для чтения. Всё про вымышленный мир борды — <Link href="/about">на странице проекта</Link>.</p></>:<><h1>Фотографии</h1><p>Вложения иллюстрируют вымышленные разговоры. Фотографии предоставлены их авторами на Unsplash и используются по <a href="https://unsplash.com/license" target="_blank" rel="noreferrer">Unsplash License</a>.</p><div className="source-grid">{assets.map(a=><a href={a.source_page_url} target="_blank" rel="noreferrer" key={a.file}><img src={assetUrl(a)} alt="Фотография" loading="lazy"/><span>{a.author}<ExternalLink size={12}/></span></a>)}</div></>}</section>:
+-    !snapshot?<section className="empty-state"><h1>{syncing?'Подключаемся к борде…':'Не удалось подключиться к борде'}</h1><p>{serverError}</p><button className="primary-button" disabled={syncing} onClick={()=>void sync()}>Попробовать ещё раз</button></section>:isHome?<><div className="welcome-line"><span><span className="welcome-star">✳</span> Добро пожаловать. Располагайся, анон.</span><Link href="/rules">Сначала прочитай правила <ArrowUpRight size={12}/></Link></div>{directory()}<section className="featured-section"><div className="section-heading"><h1>Обсуждают на досках <span className="small-dot"/></h1><Link href="/catalog">Все треды <ArrowUpRight size={14}/></Link></div><div className="featured-grid">{featured.map(card)}</div></section><div className="home-columns"><section><div className="section-heading activity-heading"><h2>Последние разговоры</h2><button className="text-button" onClick={refresh}><RefreshCw size={13} className={refreshing?'spinning':''}/>Обновить</button></div><div className="home-thread-list">{recent.slice(0,6).map(t=><div className="thread-preview" key={t.id}>{op(t)}{!prefs.compact&&countPosts(t,live)>0&&<div className="preview-replies">{t.posts.slice(Math.max(0,countPosts(t,live)-1),countPosts(t,live)).map(p=>reply(t,p))}</div>}</div>)}</div><Link className="more-link" href="/catalog">Ещё разговоры <ChevronRight size={15}/></Link></section>{feedRail()}</div></>:
++    !snapshot?<section className="empty-state"><h1>{syncing?'Подключаемся к борде…':'Не удалось подключиться к борде'}</h1><p>{serverError}</p><button className="primary-button" disabled={syncing} onClick={()=>void sync(true)}>Попробовать ещё раз</button></section>:isHome?<><div className="welcome-line"><span><span className="welcome-star">✳</span> Добро пожаловать. Располагайся, анон.</span><Link href="/rules">Сначала прочитай правила <ArrowUpRight size={12}/></Link></div>{directory()}<section className="featured-section"><div className="section-heading"><h1>Обсуждают на досках <span className="small-dot"/></h1><Link href="/catalog">Все треды <ArrowUpRight size={14}/></Link></div><div className="featured-grid">{featured.map(card)}</div></section><div className="home-columns"><section><div className="section-heading activity-heading"><h2>Последние разговоры</h2><button className="text-button" onClick={refresh}><RefreshCw size={13} className={refreshing?'spinning':''}/>Обновить</button></div><div className="home-thread-list">{recent.slice(0,6).map(t=><div className="thread-preview" key={t.id}>{op(t)}{!prefs.compact&&countPosts(t,live)>0&&<div className="preview-replies">{t.posts.slice(Math.max(0,countPosts(t,live)-1),countPosts(t,live)).map(p=>reply(t,p))}</div>}</div>)}</div><Link className="more-link" href="/catalog">Ещё разговоры <ChevronRight size={15}/></Link></section>{feedRail()}</div></>:
+     snapshot.older&&!thread&&!['stats','history'].includes(area)?<section className="empty-state"><h2>{serverError?'Загрузка прервана':'Открываем архив…'}</h2><p>Загружено тредов · {threads.length}</p></section>:
+     tool?<ReaderTools key={area+(searchParams.get('day')||'')} initialDay={searchParams.get('day')||''} metrics={snapshot.metrics} area={area} threads={visibleThreads} live={live} now={now} story={snapshot.story} visits={visits}/>:!known?<section className="empty-state"><span className="empty-symbol">404</span><h1>Здесь пока тихо</h1><p>Такой доски или треда нет. Вернёмся туда, где разговор?</p><Link href="/" className="primary-button">На главную</Link></section>:
+-    thread?<section className="thread-page"><div className="breadcrumbs"><Link href="/">Главная</Link><ChevronRight size={12}/><Link href={`/${thread.board}/`}>/{thread.board}/ — {board?.name}</Link><ChevronRight size={12}/><span>Тред №{thread.id}</span></div><div className="thread-page-heading"><div><span className="tiny-label">/{thread.board}/ · {board?.name.toUpperCase()}</span><h1>{thread.title}</h1><p>{countPosts(thread,live)} {plural(countPosts(thread,live),'ответ','ответа','ответов')} · {thread.archive?'В архиве':`Читают · ${readersFor(thread,online)}`}</p></div><button className="secondary-button" onClick={()=>setReadonly(true)}><Lock size={14}/>Только чтение</button></div><div className="thread-toolbar"><Link href={`/${thread.board}/`}><ArrowLeft size={14}/>К доске</Link><Link href={`/${thread.board}/catalog`}><LayoutGrid size={14}/>Каталог</Link><button onClick={()=>toggleSaved(thread.id)} className={saved.includes(thread.id)?'is-saved':''}><Bookmark size={14}/>{saved.includes(thread.id)?'Сохранён':'В избранное'}</button><Link href="#thread-bottom" className="push-right"><ArrowDown size={14}/>Вниз</Link></div>{thread.locked&&<div className="notice-box"><Lock size={15}/>Тред закрыт модерацией: {thread.moderation?.reason}. История и прежние сообщения сохранены.</div>}{thread.archive&&<div className="notice-box"><Lock size={15}/>Этот тред в архиве. Разговор сохранён целиком.</div>}<div className="thread-full">{op(thread,true)}<div className="thread-replies">{thread.posts.slice(0,ready?shown:countPosts(thread,live)).map(p=>reply(thread,p))}</div></div><div id="thread-bottom" className="thread-updater"><div className="updater-controls"><button className={pending?'primary-button':'secondary-button'} onClick={pending?reveal:refresh}><RefreshCw size={14} className={refreshing?'spinning':''}/>{pending?`Показать новые ответы (${pending})`:'Обновить тред'}</button>{!thread.archive&&<label><Switch checked={prefs.auto} onCheckedChange={auto=>setPrefs(p=>({...p,auto}))} aria-label="Автообновление треда"/>Автообновление</label>}</div><span className="subtle" aria-live="polite">{pending?`Непрочитанных ответов: ${pending}`:'Все доступные ответы прочитаны'}</span></div><div className="readonly-bar"><Lock size={14}/><span>Можно читать, сохранять и возвращаться. Отправка сообщений отключена.</span></div><div className="related-threads"><h2>Ещё на /{thread.board}/</h2>{recent.filter(t=>t.board===thread.board&&t.id!==thread.id).slice(0,3).map(t=><Link href={threadUrl(t)} key={t.id}><span>{t.title}</span><span>{countPosts(t,live)} {plural(countPosts(t,live),'ответ','ответа','ответов')} <ChevronRight size={13}/></span></Link>)}</div></section>:
++    thread?<section className="thread-page"><div className="breadcrumbs"><Link href="/">Главная</Link><ChevronRight size={12}/><Link href={`/${thread.board}/`}>/{thread.board}/ — {board?.name}</Link><ChevronRight size={12}/><span>Тред №{thread.id}</span></div><div className="thread-page-heading"><div><span className="tiny-label">/{thread.board}/ · {board?.name.toUpperCase()}</span><h1>{thread.title}</h1><p>{countPosts(thread,live)} {plural(countPosts(thread,live),'ответ','ответа','ответов')} · {thread.archive?'В архиве':snapshot?.mirror?'Копия на GitHub':`Читают · ${readersFor(thread,online)}`}</p></div><button className="secondary-button" onClick={()=>setReadonly(true)}><Lock size={14}/>Только чтение</button></div><div className="thread-toolbar"><Link href={`/${thread.board}/`}><ArrowLeft size={14}/>К доске</Link><Link href={`/${thread.board}/catalog`}><LayoutGrid size={14}/>Каталог</Link><button onClick={()=>toggleSaved(thread.id)} className={saved.includes(thread.id)?'is-saved':''}><Bookmark size={14}/>{saved.includes(thread.id)?'Сохранён':'В избранное'}</button><Link href="#thread-bottom" className="push-right"><ArrowDown size={14}/>Вниз</Link></div>{thread.locked&&<div className="notice-box"><Lock size={15}/>Тред закрыт модерацией: {thread.moderation?.reason}. История и прежние сообщения сохранены.</div>}{thread.archive&&<div className="notice-box"><Lock size={15}/>Этот тред в архиве. Разговор сохранён целиком.</div>}<div className="thread-full">{op(thread,true)}<div className="thread-replies">{thread.posts.slice(0,ready?shown:countPosts(thread,live)).map(p=>reply(thread,p))}</div></div><div id="thread-bottom" className="thread-updater"><div className="updater-controls"><button className={pending?'primary-button':'secondary-button'} onClick={pending?reveal:refresh}><RefreshCw size={14} className={refreshing?'spinning':''}/>{pending?`Показать новые ответы (${pending})`:'Обновить тред'}</button>{!thread.archive&&<label><Switch checked={prefs.auto} onCheckedChange={auto=>setPrefs(p=>({...p,auto}))} aria-label="Автообновление треда"/>Автообновление</label>}</div><span className="subtle" aria-live="polite">{pending?`Непрочитанных ответов: ${pending}`:'Все доступные ответы прочитаны'}</span></div><div className="readonly-bar"><Lock size={14}/><span>Можно читать, сохранять и возвращаться. Отправка сообщений отключена.</span></div><div className="related-threads"><h2>Ещё на /{thread.board}/</h2>{recent.filter(t=>t.board===thread.board&&t.id!==thread.id).slice(0,3).map(t=><Link href={threadUrl(t)} key={t.id}><span>{t.title}</span><span>{countPosts(t,live)} {plural(countPosts(t,live),'ответ','ответа','ответов')} <ChevronRight size={13}/></span></Link>)}</div></section>:
+     <section className="listing-page"><div className="breadcrumbs"><Link href="/">Главная</Link><ChevronRight size={12}/><span>{board?`/${board.code}/`:title}</span>{isArchive&&board&&<><ChevronRight size={12}/><span>Архив</span></>}</div><div className="page-heading"><div><h1>{board&&<span className="heading-code">/{board.code}/</span>}{title}{isArchive&&board?' · архив':''}</h1><p>{board?.description||(isSaved?'Разговоры, к которым хочется вернуться.':isArchive?'Закончившиеся разговоры остаются здесь.':isSearch?searchTerm?`Результаты для «${searchTerm}»`:'Заголовки, темы и ответы — одним поиском.':'Разговоры со всех уголков Полночи.')}</p></div><button className="secondary-button" onClick={()=>setReadonly(true)}><Lock size={14}/>Только чтение</button></div>{board&&!isArchive&&<div className="board-pinned"><Pin size={14}/><Link href="/rules">Добро пожаловать в /{board.code}/. Правила доски и немного здравого смысла</Link><span>закреплено</span></div>}{isSearch&&<form className="large-search" onSubmit={search}><Search size={18}/><input aria-label="Что найти" value={query} onChange={e=>setQuery(e.target.value)} placeholder="Название игры, тема или фраза…"/><button className="primary-button" type="submit">Найти</button></form>}<div className="list-toolbar"><Tabs value={view} onValueChange={v=>changeListing({view:v==='grid'?'grid':'list'})}><TabsList variant="line"><TabsTrigger value="list"><List size={14}/>Лента</TabsTrigger><TabsTrigger value="grid"><LayoutGrid size={14}/>Каталог</TabsTrigger></TabsList></Tabs><span className="results-count">{sorted.length} {plural(sorted.length,'тред','треда','тредов')}</span><div className="list-tools">{!board&&<Select value={filter} onValueChange={filter=>changeListing({filter})}><SelectTrigger aria-label="Фильтр доски" className="sort-select"><SelectValue/></SelectTrigger><SelectContent><SelectItem value="all">Все доски</SelectItem>{boards.map(b=><SelectItem value={b.code} key={b.code}>/{b.code}/ — {b.name}</SelectItem>)}</SelectContent></Select>}<Select value={sort} onValueChange={v=>changeListing({sort:v==='new'||v==='replies'?v:'bump'})}><SelectTrigger aria-label="Сортировка" className="sort-select"><SelectValue/></SelectTrigger><SelectContent><SelectItem value="bump">По активности</SelectItem><SelectItem value="new">Сначала новые</SelectItem><SelectItem value="replies">По ответам</SelectItem></SelectContent></Select>{board&&<Link href={isArchive?`/${board.code}/`:`/${board.code}/archive`} className="archive-link">{isArchive?'К доске':'Архив'}</Link>}<button className="icon-button" aria-label="Обновить список" onClick={refresh}><RefreshCw size={15} className={refreshing?'spinning':''}/></button></div></div>{pageThreads.length?<><div className={view==='grid'?'catalog-grid':'thread-list'}>{pageThreads.map(t=>view==='grid'?card(t):<section className="thread-preview" key={t.id}>{op(t)}{!prefs.compact&&countPosts(t,live)>0&&<><div className="omitted"><span>{Math.max(0,countPosts(t,live)-2)} {plural(Math.max(0,countPosts(t,live)-2),'ответ скрыт','ответа скрыто','ответов скрыто')}.</span> <Link href={threadUrl(t)}>Открыть весь тред</Link></div><div className="preview-replies">{t.posts.slice(Math.max(0,countPosts(t,live)-2),countPosts(t,live)).map(p=>reply(t,p))}</div></>}</section>)}</div>{pages>1&&<Pagination className="site-pagination" aria-label="Страницы тредов"><PaginationContent>{pageRange(shownPage,pages).map((n,j,nums)=>{const i=n-1;return <PaginationItem key={i}>{j>0&&n-nums[j-1]>1&&<span aria-hidden="true"> … </span>}<PaginationLink href={boardHref(pageHref(i+1))} isActive={shownPage===i+1} aria-label={`Страница ${i+1}`} onClick={e=>goPage(e,i+1)}>{i+1}</PaginationLink></PaginationItem>})}{shownPage<pages&&<PaginationItem><PaginationLink size="default" href={boardHref(pageHref(shownPage+1))} onClick={e=>goPage(e,shownPage+1)}>Дальше <ChevronRight size={14}/></PaginationLink></PaginationItem>}</PaginationContent></Pagination>}</>:<div className="empty-state"><Bookmark size={30}/><h2>{isSaved?'Пока нет избранных тредов':'Ничего не нашлось'}</h2><p>{isSaved?'Нажми закладку рядом с заголовком — тред останется здесь.':'Попробуй другую фразу или другую доску.'}</p><Link href="/catalog" className="secondary-button">Посмотреть все треды</Link></div>}{hidden.length>0&&<button className="text-button restore-hidden" onClick={()=>{setHidden([]);persist('polnoch-hidden',[]);toast('Скрытые треды возвращены');}}>Показать скрытые треды ({hidden.length})</button>}</section>}
+    </main><footer className="footer"><div><Link href="/" className="footer-brand">полночь<span>*</span></Link><span>Разговор продолжается.</span></div><nav aria-label="Информация"><Link href="/chronicle">Сводка</Link><Link href="/about">О борде</Link><Link href="/rules">Правила</Link><Link href="/faq">Помощь</Link><Link href="/sources">Фотографии</Link><button className="text-button" onClick={()=>setSettings(true)}>Настройки</button></nav><a href="#" onClick={e=>{e.preventDefault();window.scrollTo({top:0,behavior:'smooth'});}} className="back-top">Наверх <ArrowUp size={13}/></a></footer>
+   </div>
+--- a/lib/asset-url.ts
++++ b/lib/asset-url.ts
+@@ -1,8 +1,6 @@
+ import type { Asset } from './board-data';
+ 
+ export function assetUrl(asset: Asset): string {
+-  // New API assets carry a backend URL; old immutable assets keep local paths.
+-  if(typeof document!=='undefined' && document.querySelector('meta[name="polnoch-apk"]') && asset.filename && /^[a-z0-9-]+\.webp$/.test(asset.filename) && document.querySelector('meta[name="polnoch-apk"]')?.getAttribute('content')?.split(',').includes(asset.filename))return '/images/'+asset.filename;
+-  if (asset.url && /^https:\/\/polnoch\.undercoder57\.chatgpt\.site\/images\/[a-z0-9-]+\.webp$/.test(asset.url)) return asset.url;
+-  return `/images/${asset.filename}`;
++  if(/^[a-z0-9-]+[.]webp$/.test(asset.filename))return '/images/'+asset.filename;
++  return '/favicon.svg';
+ }
+--- a/github-pages/route.ts
++++ b/github-pages/route.ts
+@@ -10,7 +10,7 @@
+   const current = new URL(currentHref);
+   const route = new URL(href, routeFromHref(currentHref));
+   if (route.origin !== current.origin) return route.href;
+-  current.search = '';
++  current.search = current.searchParams.get('mirror')==='1'?'?mirror=1':'';
+   current.hash = `${route.pathname}${route.search}${route.hash}`;
+   return current.href;
+ }
