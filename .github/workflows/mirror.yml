@@ -1,0 +1,57 @@
+name: Polnoch mirror
+on:
+  schedule:
+    - cron: '7,22,37,52 * * * *'
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/mirror.yml'
+      - '.github/publish.mjs'
+      - 'index.html'
+
+permissions:
+  contents: read
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    outputs:
+      updated: ${{ steps.copy.outputs.updated }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+      - id: copy
+        if: hashFiles('.github/publish.mjs') != ''
+        run: |
+          set -eu
+          mkdir _site
+          cp -R .nojekyll assets images index.html 404.html favicon.svg _site/
+          cd _site
+          node ../.github/publish.mjs
+      - uses: actions/upload-pages-artifact@v4
+        if: steps.copy.outputs.updated == 'yes'
+        with:
+          path: _site
+  deploy:
+    needs: build
+    if: needs.build.outputs.updated == 'yes'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
