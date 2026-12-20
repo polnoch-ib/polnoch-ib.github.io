@@ -21,7 +21,18 @@ async function request(url){
  const res=await fetch(url,{redirect:'error',signal:AbortSignal.timeout(60000),cache:'no-store'});
  if(!res.ok)throw Error('HTTP '+res.status);return res;
 }
-export function pack(data,path){
+export function publicMobile(raw,cutoff){
+ const cursor=Math.min(raw.cursor,Math.floor(cutoff/1000)-1577836801);
+ if(!Number.isSafeInteger(raw.cursor)||!Number.isSafeInteger(cursor)||cursor<=0||!Array.isArray(raw.items))throw Error('Invalid mobile feed');
+ const items=[];
+ for(const {time,path,tag,id,title,text} of raw.items){
+  if(!Number.isSafeInteger(time)||!Number.isSafeInteger(id)||typeof path!=='string'||!/^\/[a-z]{1,12}\/thread\/\d+#p\d+$/.test(path)||
+   (tag!=='e'&&tag!=='r'+id)||typeof title!=='string'||typeof text!=='string')throw Error('Invalid mobile item');
+  if(time<=cursor)items.push({time,path,tag,id,title,text});
+ }
+ return {cursor,items};
+}
+export function pack(data,path,release){
  const {catalog,...state}=data;
  mkdirSync(path,{recursive:true});
  const parts=[];
@@ -39,22 +50,30 @@ export function pack(data,path){
    block.push(t);bytes+=size;
  }
  if(block.length)save(block);
- const index={state,parts,count:catalog.length};
+ const index={state,parts,count:catalog.length,release};
  writeFileSync(path+'/index.json',JSON.stringify(index));
  return index;
 }
 async function publish(){
  const local=process.argv[2];
  const fresh=clean(local?JSON.parse(readFileSync(local)):await (await request(origin+'/api/board?client=2')).json());
+ let release;
  if(!local){
+  const {version,code}=await (await request(origin+'/api/mobile?version=1')).json();
+  if(!Number.isSafeInteger(code)||code<1||typeof version!=='string'||!/^\d+\.\d+\.\d+$/.test(version))throw Error('Invalid version');
+  release={version,code};
   const result=await fetch('https://polnoch-ib.github.io/mirror/index.json?check='+Date.now(),{signal:AbortSignal.timeout(30000)});
   if(!result.ok&&result.status!==404)throw Error('Cannot verify published version');
   const prev=result.ok?await result.json():JSON.parse(readFileSync('../mirror/index.json'));
   if(!prev.count||!prev.state?.serverTime)throw Error('Invalid baseline');
   if(fresh.serverTime<prev.state.serverTime||fresh.catalog.length<prev.count||fresh.revision<prev.state.revision||Math.abs(Date.now()-fresh.serverTime)>900000)throw Error('Snapshot regressed or stale');
-  if(process.env.GITHUB_EVENT_NAME==="schedule"&&result.ok&&fresh.live.sequence===prev.state.live.sequence&&fresh.catalogRevision===prev.state.catalogRevision&&fresh.lastPublication===prev.state.lastPublication&&Math.floor((fresh.serverTime+10800000)/86400000)===Math.floor((prev.state.serverTime+10800000)/86400000)){
+  if(process.env.GITHUB_EVENT_NAME==="schedule"&&result.ok&&release.code===prev.release?.code&&fresh.live.sequence===prev.state.live.sequence&&fresh.catalogRevision===prev.state.catalogRevision&&fresh.lastPublication===prev.state.lastPublication&&Math.floor((fresh.serverTime+10800000)/86400000)===Math.floor((prev.state.serverTime+10800000)/86400000)){
     console.log('No new posts');return;
   }
+  const mobile=publicMobile(await (await request(origin+'/api/mobile')).json(),fresh.serverTime);
+  mkdirSync('mirror',{recursive:true});
+  writeFileSync('mirror/version.json',JSON.stringify(release));
+  writeFileSync('mirror/mobile.json',JSON.stringify(mobile));
   const files=new Set(fresh.catalog.flatMap(t=>[t,...t.posts]).map(p=>p.image?.filename).filter(Boolean));
   for(const f of files){
    if(!/^[a-z0-9-]+[.]webp$/.test(f))throw Error('Invalid image');
@@ -64,7 +83,7 @@ async function publish(){
    writeFileSync('images/'+f,img);
   }
  }
- console.log(pack(fresh,'mirror').count+' public threads');
+ console.log(pack(fresh,'mirror',release).count+' public threads');
  if(!local)appendFileSync(process.env.GITHUB_OUTPUT,'updated=yes\n');
 }
 if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href)await publish();
